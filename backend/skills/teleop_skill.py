@@ -30,12 +30,17 @@ here are only a fallback.
 from __future__ import annotations
 
 import json
+import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 import config
+from skills.outcome import SkillOutcome
+
+logger = logging.getLogger("uvicorn.error")
 
 START_TELEOPERATION = "teleop.start_teleoperation"
 STOP_TELEOPERATION = "teleop.stop_teleoperation"
@@ -375,3 +380,74 @@ def _summarize(action: str, structured: Any, text_parts: list[str], is_error: bo
         return answer or "已获取双摄画面的视觉回答。"
 
     return "已完成遥操操作。"
+
+
+def _redact_tokens(value: object) -> object:
+    """Strip auth tokens from any URL-looking strings before narration."""
+    if isinstance(value, str):
+        cleaned = re.sub(r"[?&]token=[^&#\s\"']*", "", value)
+        # Collapse separators left by the removed token param: ?& -> ?, && -> &,
+        # a leading & (when ? was removed) -> ?, and trailing ?/&.
+        cleaned = re.sub(r"\?&", "?", cleaned)
+        cleaned = re.sub(r"&&", "&", cleaned)
+        cleaned = re.sub(r"(?<!\?)&(?=[^?]*$)", "?", cleaned)
+        cleaned = re.sub(r"[?&]$", "", cleaned)
+        return cleaned
+    if isinstance(value, dict):
+        return {key: _redact_tokens(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_tokens(item) for item in value]
+    return value
+
+
+def _narration_payload(action: str, structured: object) -> str:
+    """Compact the tool result for the narration pass (cap size, drop noise)."""
+    if not isinstance(structured, dict):
+        return json.dumps(_redact_tokens(structured), ensure_ascii=False)[:2000]
+    payload: dict[str, object] = {}
+    if action == GET_JOINT_CURVES:
+        payload["seconds"] = structured.get("seconds")
+        for side in ("leader", "follower"):
+            series = structured.get(side)
+            if isinstance(series, dict):
+                payload[side] = {
+                    axis: (values[-1] if isinstance(values, list) and values else None)
+                    for axis, values in series.items()
+                }
+    if action == GET_INFERENCE_STATUS:
+        status = structured.get("status") or {}
+        payload["status"] = {
+            key: status.get(key)
+            for key in ("phase", "running", "resident", "model_warm", "total_dispatches", "error")
+        }
+        return json.dumps(_redact_tokens(payload), ensure_ascii=False)[:2000]
+    if action == ASK_CAMERA_VISION:
+        # Pass the answer through; cap size and strip any incidental token URLs.
+        payload["vision_status"] = structured.get("vision_status")
+        payload["answer"] = structured.get("answer")
+        payload["capture_source"] = structured.get("capture_source")
+        return json.dumps(_redact_tokens(payload), ensure_ascii=False)[:2000]
+    status = structured.get("status")
+    if isinstance(status, dict):
+        payload["status"] = {
+            key: status.get(key)
+            for key in ("mode", "phase", "running", "pid", "episode", "error", "teleop_config")
+        }
+    if action == GET_TELEOPERATION_STATUS:
+        payload["has_dashboard"] = bool(structured.get("dashboard_url"))
+    return json.dumps(_redact_tokens(payload), ensure_ascii=False)[:2000]
+
+
+async def handle(turn: object, action: str, arguments: object) -> SkillOutcome:
+    """Agent-facing entry point: call a teleop MCP tool and prep narration meta."""
+    try:
+        result = await TeleopMCPSkill().execute(action, arguments)
+    except Exception as exc:  # network/contract failure: tell the user, don't crash the turn
+        logger.warning("teleop skill %s failed: %s", action, exc)
+        return SkillOutcome(narration_text="抱歉，我这边连不上遥操服务，稍后再试。")
+    meta = {
+        "action": result.action,
+        "ok": result.ok,
+        "payload": _narration_payload(result.action, result.structured),
+    }
+    return SkillOutcome(narration_text=result.fallback_summary, narration_meta=meta)

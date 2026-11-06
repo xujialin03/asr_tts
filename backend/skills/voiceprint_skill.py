@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import httpx
 
 import config
+from skills.outcome import SkillOutcome
 
 
 SET_CURRENT_PREFERRED_NAME = "voiceprint.set_current_preferred_name"
@@ -87,3 +88,11 @@ class VoiceprintManagementSkill:
             action=SET_CURRENT_PREFERRED_NAME,
             preferred_name=preferred_name,
         )
+
+
+async def handle(turn: object, action: str, arguments: object) -> SkillOutcome:
+    """Agent-facing entry point: route a voiceprint action to SkillOutcome."""
+    result = await VoiceprintManagementSkill(turn.speaker_id).execute(action, arguments)
+    if result.action == SET_CURRENT_PREFERRED_NAME:
+        return SkillOutcome(preferred_name=result.preferred_name)
+    raise RuntimeError(f"unhandled voiceprint skill action: {result.action}")

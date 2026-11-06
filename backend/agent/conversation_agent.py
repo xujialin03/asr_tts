@@ -1,8 +1,10 @@
 """Lightweight in-process agent for direct voice conversations.
 
 Session owns voice turns, speaker eligibility, and context persistence. This
-agent owns prompt construction, OpenAI-compatible model calls, structured reply
-parsing, and the narrow set of skills available to the current speaker.
+agent owns prompt construction, structured reply parsing, and skill dispatch.
+The direct model call lives in agent.llm; each skill's execution contract and
+usage rule live in skills/*, and skills/registry maps an action name to a
+handler, so the agent body stays one chat/execute/narrate loop.
 """
 
 from __future__ import annotations
@@ -10,117 +12,23 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass
 from typing import Any
-
-import httpx
 
 import config
 import prompts
-from session_skill import INVITE_SPEAKER, InviteStatus, SessionInviteSkill
-from teleop_skill import TeleopMCPSkill
-from voiceprint_skill import SET_CURRENT_PREFERRED_NAME, VoiceprintManagementSkill
+from agent.contracts import (
+    AgentReply,
+    AgentTurn,
+    MAX_TTS_INSTRUCTION_CHARS,
+    RESPONSE_CONTRACT,
+    TOOL_RESULT_CONTRACT,
+)
+from agent.llm import chat
+from skills import session_skill, teleop_skill, voiceprint_skill
+from skills.outcome import SkillOutcome
+from skills.registry import resolve as resolve_skill
 
 logger = logging.getLogger("uvicorn.error")
-
-MAX_TTS_INSTRUCTION_CHARS = 500
-
-TOOL_RESULT_CONTRACT = """[TOOL_RESULT]
-{name}
-{payload}
-[/TOOL_RESULT]
-上一步技能已经真实执行。请用一两句口语、自然地转述上面的关键结果给用户（例如当前是否在运行、参数、数值概况），只输出 JSON 对象 {{"text":"...","instruction":"..."}}，不要 actions，不要念 URL。"""
-
-
-def _redact_tokens(value: object) -> object:
-    """Strip auth tokens from any URL-looking strings before narration."""
-    if isinstance(value, str):
-        import re
-
-        cleaned = re.sub(r"[?&]token=[^&#\s\"']*", "", value)
-        # Collapse separators left by the removed token param: ?& -> ?, && -> &,
-        # a leading & (when ? was removed) -> ?, and trailing ?/&.
-        cleaned = re.sub(r"\?&", "?", cleaned)
-        cleaned = re.sub(r"&&", "&", cleaned)
-        cleaned = re.sub(r"(?<!\?)&(?=[^?]*$)", "?", cleaned)
-        cleaned = re.sub(r"[?&]$", "", cleaned)
-        return cleaned
-    if isinstance(value, dict):
-        return {key: _redact_tokens(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redact_tokens(item) for item in value]
-    return value
-
-
-def _narration_payload(action: str, structured: object) -> str:
-    """Compact the tool result for the narration pass (cap size, drop noise)."""
-    if not isinstance(structured, dict):
-        return json.dumps(_redact_tokens(structured), ensure_ascii=False)[:2000]
-    payload: dict[str, object] = {}
-    if action == "teleop.get_joint_curves":
-        payload["seconds"] = structured.get("seconds")
-        for side in ("leader", "follower"):
-            series = structured.get(side)
-            if isinstance(series, dict):
-                payload[side] = {
-                    axis: (values[-1] if isinstance(values, list) and values else None)
-                    for axis, values in series.items()
-                }
-    if action == "teleop.get_inference_status":
-        status = structured.get("status") or {}
-        payload["status"] = {
-            key: status.get(key)
-            for key in ("phase", "running", "resident", "model_warm", "total_dispatches", "error")
-        }
-        return json.dumps(_redact_tokens(payload), ensure_ascii=False)[:2000]
-    if action == "teleop.ask_camera_vision":
-        # Pass the answer through; cap size and strip any incidental token URLs.
-        payload["vision_status"] = structured.get("vision_status")
-        payload["answer"] = structured.get("answer")
-        payload["capture_source"] = structured.get("capture_source")
-        return json.dumps(_redact_tokens(payload), ensure_ascii=False)[:2000]
-    status = structured.get("status")
-    if isinstance(status, dict):
-        payload["status"] = {
-            key: status.get(key)
-            for key in ("mode", "phase", "running", "pid", "episode", "error", "teleop_config")
-        }
-    if action == "teleop.get_teleoperation_status":
-        payload["has_dashboard"] = bool(structured.get("dashboard_url"))
-    return json.dumps(_redact_tokens(payload), ensure_ascii=False)[:2000]
-
-RESPONSE_CONTRACT = """[DIRECT_LLM_RESPONSE_CONTRACT]
-只输出一个合法 JSON 对象，不要 Markdown 围栏或额外文字：
-{"text":"要展示并朗读给用户的完整回复","instruction":"简短中文语气指令","actions":[{"name":"项目技能名","arguments":{}}]}
-
-规则：
-- text 是完整、自然的口语回复。
-- instruction 是简短中文 TTS 语气指令。
-- actions 必须是数组；无动作时为 []。
-- 仅可使用系统消息列出的项目技能；不可虚构技能或传入未定义参数。
-[/DIRECT_LLM_RESPONSE_CONTRACT]
-"""
-
-
-@dataclass(frozen=True)
-class AgentTurn:
-    session_id: str
-    turn_id: str
-    speaker_id: str
-    speaker: dict[str, Any]
-    text: str
-    wake_event: bool
-    joined_session: bool
-    should_ask_name: bool
-    response_type: str
-
-
-@dataclass(frozen=True)
-class AgentReply:
-    text: str
-    instruction: str = ""
-    preferred_name: str | None = None
-    invited_speaker_ids: tuple[str, ...] = ()
 
 
 class VoiceConversationAgent:
@@ -130,12 +38,18 @@ class VoiceConversationAgent:
         aliases = "、".join(f"“{word}”" for word in config.WAKE_WORDS if word)
         # Each skill owns both its action contract and its usage rule; the agent
         # only lists which skills are enabled for this session, so adding a skill
-        # means one new class + one line here, with no prompt-string edits.
-        skill_defs = [VoiceprintManagementSkill.action_definition(), SessionInviteSkill.action_definition()]
-        skill_rules = [VoiceprintManagementSkill.usage_rule(), SessionInviteSkill.usage_rule()]
+        # means one new module + one line here, with no prompt-string edits.
+        skill_defs = [
+            voiceprint_skill.VoiceprintManagementSkill.action_definition(),
+            session_skill.SessionInviteSkill.action_definition(),
+        ]
+        skill_rules = [
+            voiceprint_skill.VoiceprintManagementSkill.usage_rule(),
+            session_skill.SessionInviteSkill.usage_rule(),
+        ]
         if config.TELEOP_ENABLED:
-            skill_defs.extend(TeleopMCPSkill.definitions())
-            skill_rules.append(TeleopMCPSkill.usage_rule())
+            skill_defs.extend(teleop_skill.TeleopMCPSkill.definitions())
+            skill_rules.append(teleop_skill.TeleopMCPSkill.usage_rule())
         return prompts.load("agent_system").format(
             agent_name=config.AGENT_NAME,
             wake_word_aliases=aliases or "任何 ASR 对你名字的近音转写",
@@ -206,81 +120,23 @@ class VoiceConversationAgent:
 
     async def _execute_actions(
         self, turn: AgentTurn, actions: list[dict[str, Any]]
-    ) -> tuple[str | None, str, dict[str, Any] | None, tuple[str, ...]]:
-        """Execute the single action.
+    ) -> SkillOutcome:
+        """Route the single action to its skill handler.
 
-        Returns (preferred_name, narration_text, narration_meta, invited_ids).
         Voiceprint is a silent side effect (the model's own text covers it).
         Teleop actions return data the user must hear, so narration_text is the
         skill's fallback summary; respond() upgrades it via a second model pass.
         """
         if not actions:
-            return None, "", None, ()
+            return SkillOutcome()
         action = actions[0]
         name = action.get("name")
         if not isinstance(name, str):
             raise RuntimeError("direct LLM action name must be a string")
-        if name == SET_CURRENT_PREFERRED_NAME:
-            # The model cannot choose a target speaker: the skill binds to turn.speaker_id.
-            result = await VoiceprintManagementSkill(turn.speaker_id).execute(
-                name,
-                action.get("arguments"),
-            )
-            if result.action == SET_CURRENT_PREFERRED_NAME:
-                return result.preferred_name, "", None, ()
-            raise RuntimeError(f"unhandled voiceprint skill action: {result.action}")
-        if name == INVITE_SPEAKER:
-            try:
-                result = await SessionInviteSkill().execute(name, action.get("arguments"))
-            except Exception as exc:  # directory lookup failure: tell the user, don't crash the turn
-                logger.warning("session invite skill failed: %s", exc)
-                return None, "抱歉，我这边查不到用户目录，邀请没有成功。", None, ()
-            if result.status is InviteStatus.INVITED and result.speaker_id:
-                return None, "", None, (result.speaker_id,)
-            if result.status is InviteStatus.AMBIGUOUS:
-                return None, (
-                    f"用户目录里有 {result.match_count} 个人匹配这个称呼，"
-                    "请说全名或用更明确的称呼，我再拉 TA 进来。"
-                ), None, ()
-            return None, "没有找到这个已注册的用户，TA 需要先注册声纹，或自己说唤醒词加入。", None, ()
-        if config.TELEOP_ENABLED and TeleopMCPSkill.is_supported(name):
-            try:
-                result = await TeleopMCPSkill().execute(name, action.get("arguments"))
-            except Exception as exc:  # network/contract failure: tell the user, don't crash the turn
-                logger.warning("teleop skill %s failed: %s", name, exc)
-                return None, "抱歉，我这边连不上遥操服务，稍后再试。", None, ()
-            meta = {
-                "action": result.action,
-                "ok": result.ok,
-                "payload": _narration_payload(result.action, result.structured),
-            }
-            return None, result.fallback_summary, meta, ()
-        raise RuntimeError(f"unknown skill action: {name}")
-
-    async def _chat(self, messages: list[dict[str, str]]) -> str:
-        payload = {
-            "model": config.DIRECT_LLM_MODEL,
-            "messages": messages,
-            "temperature": config.DIRECT_LLM_TEMPERATURE,
-            "max_tokens": config.DIRECT_LLM_MAX_TOKENS,
-            "response_format": {"type": "json_object"},
-            "chat_template_kwargs": {"enable_thinking": config.DIRECT_LLM_ENABLE_THINKING},
-        }
-        headers = {"Authorization": f"Bearer {config.DIRECT_LLM_API_KEY}"} if config.DIRECT_LLM_API_KEY else {}
-        async with httpx.AsyncClient(
-            base_url=config.DIRECT_LLM_BASE_URL,
-            timeout=httpx.Timeout(config.DIRECT_LLM_TIMEOUT_SECONDS, connect=5.0),
-            headers=headers,
-        ) as client:
-            response = await client.post("/chat/completions", json=payload)
-            response.raise_for_status()
-        try:
-            raw_reply = response.json()["choices"][0]["message"]["content"]
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("direct LLM returned an invalid chat response") from exc
-        if not isinstance(raw_reply, str):
-            raise RuntimeError("direct LLM returned an empty response")
-        return raw_reply
+        handler = resolve_skill(name)
+        if handler is None:
+            raise RuntimeError(f"unknown skill action: {name}")
+        return await handler(turn, name, action.get("arguments"))
 
     async def _narrate_tool_result(
         self, turn: AgentTurn, messages: list[dict[str, Any]], meta: dict[str, Any]
@@ -293,7 +149,7 @@ class VoiceConversationAgent:
             }
         ]
         try:
-            raw = await self._chat(narration_messages)
+            raw = await chat(narration_messages)
             text, instruction, actions = self._parse_reply(raw)
         except Exception as exc:
             logger.warning("teleop narration pass failed: %s", exc)
@@ -307,18 +163,18 @@ class VoiceConversationAgent:
             raise RuntimeError("direct_llm.model is required")
         started = time.monotonic()
         messages = self._messages(turn, context)
-        text, instruction, actions = self._parse_reply(await self._chat(messages))
-        preferred_name, tool_text, tool_meta, invited_ids = await self._execute_actions(turn, actions)
-        if tool_text:
+        text, instruction, actions = self._parse_reply(await chat(messages))
+        outcome = await self._execute_actions(turn, actions)
+        if outcome.narration_text:
             # Teleop result: prefer a model-narrated update over the raw summary.
-            if tool_meta and tool_meta["ok"]:
-                narrated = await self._narrate_tool_result(turn, messages, tool_meta)
+            if outcome.narration_meta and outcome.narration_meta["ok"]:
+                narrated = await self._narrate_tool_result(turn, messages, outcome.narration_meta)
                 if narrated:
                     text, instruction = narrated
                 else:
-                    text = tool_text
+                    text = outcome.narration_text
             else:
-                text = tool_text
+                text = outcome.narration_text
         logger.info(
             "conversation agent session=%s turn=%s elapsed=%.2fs action=%s",
             turn.session_id,
@@ -329,6 +185,6 @@ class VoiceConversationAgent:
         return AgentReply(
             text=text,
             instruction=instruction,
-            preferred_name=preferred_name,
-            invited_speaker_ids=invited_ids,
+            preferred_name=outcome.preferred_name,
+            invited_speaker_ids=outcome.invited_speaker_ids,
         )

@@ -8,6 +8,7 @@ participant_ids.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -15,6 +16,9 @@ from enum import Enum
 import httpx
 
 import config
+from skills.outcome import SkillOutcome
+
+logger = logging.getLogger("uvicorn.error")
 
 INVITE_SPEAKER = "session.invite_speaker"
 
@@ -116,3 +120,24 @@ class SessionInviteSkill:
             speaker_id=str(user["id"]),
             display_name=user.get("display_name"),
         )
+
+
+async def handle(turn: object, action: str, arguments: object) -> SkillOutcome:
+    """Agent-facing entry point: resolve an invite by spoken name."""
+    try:
+        result = await SessionInviteSkill().execute(action, arguments)
+    except Exception as exc:  # directory lookup failure: tell the user, don't crash the turn
+        logger.warning("session invite skill failed: %s", exc)
+        return SkillOutcome(narration_text="抱歉，我这边查不到用户目录，邀请没有成功。")
+    if result.status is InviteStatus.INVITED and result.speaker_id:
+        return SkillOutcome(invited_speaker_ids=(result.speaker_id,))
+    if result.status is InviteStatus.AMBIGUOUS:
+        return SkillOutcome(
+            narration_text=(
+                f"用户目录里有 {result.match_count} 个人匹配这个称呼，"
+                "请说全名或用更明确的称呼，我再拉 TA 进来。"
+            )
+        )
+    return SkillOutcome(
+        narration_text="没有找到这个已注册的用户，TA 需要先注册声纹，或自己说唤醒词加入。"
+    )
