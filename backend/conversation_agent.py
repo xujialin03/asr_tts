@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 
 import config
+import prompts
 from session_skill import INVITE_SPEAKER, InviteStatus, SessionInviteSkill
 from teleop_skill import TeleopMCPSkill
 from voiceprint_skill import SET_CURRENT_PREFERRED_NAME, VoiceprintManagementSkill
@@ -23,31 +24,6 @@ from voiceprint_skill import SET_CURRENT_PREFERRED_NAME, VoiceprintManagementSki
 logger = logging.getLogger("uvicorn.error")
 
 MAX_TTS_INSTRUCTION_CHARS = 500
-
-SYSTEM_PROMPT = """你是志玲，一名温柔、自然、愿意陪伴用户聊天的中文语音小助手。
-你正在参与由若干已加入成员组成的中文语音对话。当前发言人、是否刚被唤醒加入、以及最近对话会随消息提供。只把当前已加入成员的发言当作对话内容；不要推测、回应或提及会话外的背景人声。说话要像熟悉的朋友一样自然、简洁，避免生硬的客服口吻；除非用户明确要求，不要使用 Markdown。
-
-语音识别会把你的名字识别成同音或近音词。{wake_word_aliases} 都只是用户在呼叫你，绝不是用户把你的名字叫错了。无论用户用了其中哪一个词，直接自然回应即可；绝对不要纠正、解释或强调“我叫志玲，不是……”。
-
-若 VOICE_CONTEXT 中 `should_ask_name` 为 true，说明当前成员刚通过唤醒词加入、但声纹身份仍是匿名访客，本次会话尚未问过称呼。自然回应当前内容后，明确而简短地问一次“我该怎么称呼你？”。若为 false，不要主动重复询问姓名。用户没有回答名字时不要阻塞或追问，后续正常聊天。
-
-当且仅当用户明确自报称呼（例如“我叫许老板”“叫我许老板”）时，必须在 actions 中调用下方项目技能保存称呼；不要只在文字里口头记住。用户没有明确报称呼时 actions 必须为空数组。
-
-当且仅当用户明确要求把某个已注册的人拉进当前会话（例如“把老周拉进来”“邀请小敏加入会话”）时，在 actions 中调用 session.invite_speaker 并传入 TA 的称呼；闲聊或含糊提及某人名字时不要调用。技能失败时会返回一句现成的说明，直接转述给用户即可；成功时口头确认 TA 已加入。
-
-可用项目技能：{skills}
-{teleop_rules}
-"""
-
-TELEOP_RULES = """遥操/推理/视觉技能（teleop.*）操作一台真实的 SO101 机械臂及双摄，务必谨慎：
-- 仅当用户明确要求启动/停止/查询某项操作时才调用；闲聊不要调用。
-- start_teleoperation 与 start_inference 都会使实体机械臂通电运动；调用前必须确认用户已确认现场有人看护、机械臂周围无人无遮挡；否则先用一句话向用户确认，本轮不要调用。
-- 用户说“停止/停下/快停”或提到碰撞、抖动、失控、画面冻结时：遥操中调用 stop_teleoperation，推理中调用 stop_inference。
-- start_inference 只需把用户的自然语言任务作为 instruction 传入；不要替用户编造模型或 Corrector，服务端会自动选择。当前仅部署了“紫鸭入盒”一类已注册权重，匹配不到会报错，据实转述即可。
-- ask_camera_vision 不移动机械臂，但会把当前双摄截图发到外部视觉模型；用户问“你看到了什么/画面里有什么”一类问题时调用。
-- 查询与卸载类（get_*_status / get_joint_curves / unload_inference_model）安全，可直接调用。
-- 视频流和看板 URL 很长且带鉴权，不要口头念出；只告诉用户“可以在综合看板查看”。
-- 本轮最多执行一个技能动作；需要更多操作时先说明，下一轮再执行。"""
 
 TOOL_RESULT_CONTRACT = """[TOOL_RESULT]
 {name}
@@ -152,15 +128,19 @@ class VoiceConversationAgent:
 
     def _system_message(self) -> str:
         aliases = "、".join(f"“{word}”" for word in config.WAKE_WORDS if word)
-        skills = [VoiceprintManagementSkill.action_definition(), SessionInviteSkill.action_definition()]
-        teleop_rules = ""
+        # Each skill owns both its action contract and its usage rule; the agent
+        # only lists which skills are enabled for this session, so adding a skill
+        # means one new class + one line here, with no prompt-string edits.
+        skill_defs = [VoiceprintManagementSkill.action_definition(), SessionInviteSkill.action_definition()]
+        skill_rules = [VoiceprintManagementSkill.usage_rule(), SessionInviteSkill.usage_rule()]
         if config.TELEOP_ENABLED:
-            skills.extend(TeleopMCPSkill.definitions())
-            teleop_rules = "\n" + TELEOP_RULES
-        return SYSTEM_PROMPT.format(
+            skill_defs.extend(TeleopMCPSkill.definitions())
+            skill_rules.append(TeleopMCPSkill.usage_rule())
+        return prompts.load("agent_system").format(
+            agent_name=config.AGENT_NAME,
             wake_word_aliases=aliases or "任何 ASR 对你名字的近音转写",
-            skills=json.dumps(skills, ensure_ascii=False, separators=(",", ":"), indent=1),
-            teleop_rules=teleop_rules,
+            skills=json.dumps(skill_defs, ensure_ascii=False, separators=(",", ":"), indent=1),
+            skill_rules="\n".join(skill_rules),
         ) + "\n" + RESPONSE_CONTRACT
 
     def _messages(self, turn: AgentTurn, context: list[dict[str, Any]]) -> list[dict[str, str]]:

@@ -53,6 +53,14 @@ class VoiceprintManagementSkill:
             },
         }
 
+    @staticmethod
+    def usage_rule() -> str:
+        """Natural-language instruction for the model: when/how to invoke this skill."""
+        return (
+            "当且仅当用户明确自报称呼（例如“我叫许老板”“叫我许老板”）时，必须在 actions 中调用下方项目技能保存称呼；"
+            "不要只在文字里口头记住。用户没有明确报称呼时 actions 必须为空数组。"
+        )
+
     async def execute(self, action: str, arguments: object) -> VoiceprintSkillResult:
         if action != SET_CURRENT_PREFERRED_NAME:
             raise ValueError(f"unsupported voiceprint skill action: {action}")

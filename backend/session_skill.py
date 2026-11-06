@@ -62,6 +62,15 @@ class SessionInviteSkill:
             },
         }
 
+    @staticmethod
+    def usage_rule() -> str:
+        """Natural-language instruction for the model: when/how to invoke this skill."""
+        return (
+            "当且仅当用户明确要求把某个已注册的人拉进当前会话（例如“把老周拉进来”“邀请小敏加入会话”）时，"
+            "在 actions 中调用 session.invite_speaker 并传入 TA 的称呼；闲聊或含糊提及某人名字时不要调用。"
+            "技能失败时会返回一句现成的说明，直接转述给用户即可；成功时口头确认 TA 已加入。"
+        )
+
     async def execute(self, action: str, arguments: object) -> InviteSkillResult:
         if action != INVITE_SPEAKER:
             raise ValueError(f"unsupported session skill action: {action}")
