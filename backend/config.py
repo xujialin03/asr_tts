@@ -1,7 +1,9 @@
-"""Load service config from the repo-root config.yaml.
+"""Load config from two repo-root YAML files.
 
-config.yaml lives one level above the backend package. It holds the ASR/TTS
-service addresses, the direct-LLM chat settings, and the TTS voice prompt.
+config.yaml holds system/infrastructure settings (service addresses, database,
+LLM endpoints, teleop, VAD buffer). persona.yaml holds the character profile
+(name, wake/interrupt words, TTS voice). Both live one level above the backend
+package. All public ``config.XXX`` names are unchanged regardless of split.
 """
 
 from __future__ import annotations
@@ -15,14 +17,16 @@ import yaml
 # backend/config.py -> repo root is the parent of the backend dir.
 _ROOT = Path(__file__).resolve().parent.parent
 _CONFIG_PATH = os.getenv("CONFIG_PATH", str(_ROOT / "config.yaml"))
+_PERSONA_PATH = os.getenv("PERSONA_PATH", str(_ROOT / "persona.yaml"))
 
 
-def _load() -> dict:
-    with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
+def _load(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
 
 
-_cfg = _load()
+_cfg = _load(_CONFIG_PATH)
+_persona = _load(_PERSONA_PATH)
 
 
 def _url(svc: dict) -> str:
@@ -38,16 +42,16 @@ ASR_API_KEY = _asr_service.get("api_key", "")
 ASR_MODEL = _asr_service.get("model", "qwen3-asr")
 ASR_TIMEOUT_SECONDS = float(_asr_service.get("timeout_seconds", 60.0))
 TTS_BASE_URL = _url(services["tts"])
-_voiceprint_service = services.get("voiceprint", {"host": "127.0.0.1", "port": 8002})
+_voiceprint_service = services["voiceprint"]
 VOICEPRINT_BASE_URL = _url(_voiceprint_service)
 _kws_service = services.get("kws", {})
 KWS_ENABLED = bool(_kws_service.get("enabled", False))
 KWS_BASE_URL = _url(_kws_service) if _kws_service.get("host") else ""
 KWS_FAIL_OPEN = bool(_kws_service.get("fail_open", True))
 
-_postgresql = _cfg.get("database", {}).get("postgresql", {})
-POSTGRES_HOST = _postgresql.get("host", "127.0.0.1")
-POSTGRES_PORT = int(_postgresql.get("port", 5432))
+_postgresql = _cfg["database"]["postgresql"]
+POSTGRES_HOST = _postgresql["host"]
+POSTGRES_PORT = int(_postgresql["port"])
 POSTGRES_DATABASE = _postgresql.get("database", "qwen3_asr")
 POSTGRES_USER = _postgresql.get("user", "qwen3_asr")
 POSTGRES_PASSWORD = _postgresql.get("password", "")
@@ -76,63 +80,44 @@ TELEOP_ENABLED = bool(_teleop.get("enabled", False)) and bool(
     TELEOP_MCP_URL and TELEOP_MCP_TOKEN
 )
 
-_agent = _cfg.get("agent", {})
-AGENT_NAME = _agent.get("name", "志玲")
-AGENT_ROLE = _agent.get("role", "语音助理")
+_agent = _persona["agent"]
+AGENT_NAME = _agent["name"]
+AGENT_ROLE = _agent["role"]
 # Persona injected into the decision-model state so the model knows who the
 # assistant is when judging whether a turn is addressed to it.
-AGENT_PERSONA = " ".join(str(_agent.get("persona", "")).split()) or (
-    f"你叫{AGENT_NAME}，是一名{AGENT_ROLE}，正在多人语音房间中通过麦克风听取用户发言。"
-)
+AGENT_PERSONA = " ".join(str(_agent["persona"]).split())
 
-_assistant = _cfg.get("assistant", {})
-WAKE_WORDS = _assistant.get("wake_words", ["志玲", "志玲姐姐", "姐姐", "小助手"])
+_assistant = _persona["assistant"]
+WAKE_WORDS = _assistant["wake_words"]
 # Continuation-fallback gate: when the decision model marks a participant turn
 # as addressed to the assistant but chooses not to respond, we still reply if the utterance looks
 # like a follow-up question. Markers are interrogative/continuation cues; finals
 # are sentence-final particles that usually signal a question.
-FOLLOWUP_MARKERS = _assistant.get(
-    "followup_markers",
-    ["是不是", "有没有", "能不能", "要不要", "怎么", "为什么", "什么", "多少", "几点", "哪里", "哪个", "哪些", "吗", "呢", "吧"],
-)
-FOLLOWUP_SENTENCE_FINALS = _assistant.get("followup_sentence_finals", ["?", "？", "吗", "呢", "吧", "啊", "呀"])
+FOLLOWUP_MARKERS = _assistant["followup_markers"]
+FOLLOWUP_SENTENCE_FINALS = _assistant["followup_sentence_finals"]
 ACTIVE_WINDOW_SECONDS = float(_assistant.get("active_window_seconds", 20))
 
 # Input buffer: VAD pauses can split one utterance into several ASR segments.
 # When the decision model flags a segment as an incomplete fragment, we hold it
 # and merge following segments from the same speaker until the utterance is
 # complete or the buffer times out.
-_buffer = _cfg.get("buffer", {})
-BUFFER_ENABLED = bool(_buffer.get("enabled", True))
-BUFFER_MAX_WAIT_SECONDS = float(_buffer.get("max_wait_seconds", 3.0))
-BUFFER_MAX_SEGMENTS = int(_buffer.get("max_segments", 4))
-BUFFER_MAX_CHARS = int(_buffer.get("max_chars", 200))
+_buffer = _cfg["buffer"]
+BUFFER_ENABLED = bool(_buffer["enabled"])
+BUFFER_MAX_WAIT_SECONDS = float(_buffer["max_wait_seconds"])
+BUFFER_MAX_SEGMENTS = int(_buffer["max_segments"])
+BUFFER_MAX_CHARS = int(_buffer["max_chars"])
 INTERRUPT_PATTERNS = [
     re.compile(pattern, re.IGNORECASE)
-    for pattern in _assistant.get(
-        "interrupt_patterns",
-        [
-            r"等(?:一)?下",
-            r"等一等",
-            r"等会(?:儿)?",
-            r"稍等(?:一下)?",
-            r"停(?:一)?下",
-            r"暂停(?:一下)?",
-            r"慢着",
-            r"先别说(?:了)?",
-            r"别说(?:了)?",
-            r"打住",
-        ],
-    )
+    for pattern in _assistant["interrupt_patterns"]
 ]
 
-_tts = _cfg.get("tts", {})
-TTS_PROMPT = _tts.get("prompt", "")
-TTS_CFG_SCALE = max(1.0, min(float(_tts.get("cfg_scale", 4)), 10.0))
-TTS_REF_TEXT = _tts.get("ref_text", "")
+_tts = _persona["tts"]
+TTS_PROMPT = _tts["prompt"]
+TTS_CFG_SCALE = max(1.0, min(float(_tts["cfg_scale"]), 10.0))
+TTS_REF_TEXT = _tts["ref_text"]
 
 # ref_audio is stored relative to the backend dir (e.g. assets/ref_voice.wav).
-_ref = _tts.get("ref_audio", "")
+_ref = _tts["ref_audio"]
 TTS_REF_AUDIO = str(Path(__file__).resolve().parent / _ref) if _ref else ""
 
 # Interaction decision model: an OpenAI-compatible generative model that judges
