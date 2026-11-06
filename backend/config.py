@@ -1,9 +1,10 @@
-"""Load config from two repo-root YAML files.
+"""Load config from two YAML files co-located in the backend directory.
 
 config.yaml holds system/infrastructure settings (service addresses, database,
 LLM endpoints, teleop, VAD buffer). persona.yaml holds the character profile
-(name, wake/interrupt words, TTS voice). Both live one level above the backend
-package. All public ``config.XXX`` names are unchanged regardless of split.
+(name, wake/interrupt words, TTS voice). Both live beside this module, so the
+backend owns its configuration end to end. All public ``config.XXX`` names are
+unchanged regardless of split.
 """
 
 from __future__ import annotations
@@ -14,10 +15,10 @@ from pathlib import Path
 
 import yaml
 
-# backend/config.py -> repo root is the parent of the backend dir.
-_ROOT = Path(__file__).resolve().parent.parent
-_CONFIG_PATH = os.getenv("CONFIG_PATH", str(_ROOT / "config.yaml"))
-_PERSONA_PATH = os.getenv("PERSONA_PATH", str(_ROOT / "persona.yaml"))
+# backend/config.py -> config.yaml/persona.yaml sit next to the module.
+_BACKEND_DIR = Path(__file__).resolve().parent
+_CONFIG_PATH = os.getenv("CONFIG_PATH", str(_BACKEND_DIR / "config.yaml"))
+_PERSONA_PATH = os.getenv("PERSONA_PATH", str(_BACKEND_DIR / "persona.yaml"))
 
 
 def _load(path: str) -> dict:

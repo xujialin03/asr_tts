@@ -56,13 +56,13 @@ FastAPI backend
 ## 目录结构
 
 ```text
-backend/              FastAPI 后端、direct-LLM 对话 Agent 和上游服务代理
-frontend/             Vue 3 + Vite 前端
+backend/              FastAPI 后端、direct-LLM 对话 Agent 和上游服务代理；含 config.yaml / persona.yaml
+frontend/             Vue 3 + Vite 前端；含 .env（VITE_* 构建期配置）
 voiceprint-service/   CAM++ 声纹识别与用户管理服务
 kws-service/          sherpa-onnx 关键词唤醒服务
 docs/                 交互、声纹和 KWS 详细文档
 compose.yaml          KWS 与声纹服务容器配置
-config.yaml.example   应用配置模板
+backend/config.yaml.example   后端配置模板（迁移到 backend/）
 .env.example          Docker Compose 环境变量模板
 ```
 
@@ -81,13 +81,13 @@ config.yaml.example   应用配置模板
 首次运行先复制配置模板：
 
 ```bash
-cp config.yaml.example config.yaml
+cp backend/config.yaml.example backend/config.yaml
 cp .env.example .env
 ```
 
-### `config.yaml`
+### `backend/config.yaml`
 
-根目录 `config.yaml` 是后端的主要配置文件，包括：
+后端配置文件位于 `backend/`，包括：
 
 - `services.asr`：OpenAI 兼容 ASR 网关（`base_url` 带 `/v1` 前缀，含 `model`、`api_key`、`timeout_seconds`）
 - `services.tts`：Breeze-TTS-2 地址
@@ -99,9 +99,16 @@ cp .env.example .env
 - `decision_model`：交互决策模型地址、模型名、超时、思考开关和重试次数
 - `direct_llm`：对话 Agent 使用的 OpenAI 兼容聊天模型（`base_url`、`model`、`api_key`、`timeout_seconds`、`max_tokens`、`temperature`、`enable_thinking`）
 - `teleop`：LeRobot SO101 局域网 MCP（`url`/`token`/`enabled`/`timeout_seconds`），同服务暴露 9 个工具（4 遥操 + 4 推理 + 1 双摄视觉问答），`enabled=true` 且 token 非空时以 `teleop.*` 技能注入系统提示词，由进程内 direct-LLM Agent 调用；token 写进 gitignored 的 `config.yaml`，或用环境变量 `TELEOP_MCP_TOKEN`
+
+### `backend/persona.yaml`
+
+角色档案（与基建配置解耦，可按角色替换），位于 `backend/`，包括：
+
+- `agent`：角色模型（AgentProfile），注入决策模型交互判断，让模型知道"助手是谁"；进程内 direct-LLM Agent 另有一份 `conversation_agent.SYSTEM_PROMPT` 人设
+- `assistant`：唤醒词、连续对话窗口和打断正则
 - `tts`：对话 Agent 未返回动态语气时的兜底提示词、`cfg_scale`、参考音频及其文本
 
-后端默认读取仓库根目录的 `config.yaml`；可以通过 `CONFIG_PATH` 环境变量指定其他路径。`tts.ref_audio` 的相对路径以 `backend/` 为基准。
+后端默认读取 `backend/config.yaml` 与 `backend/persona.yaml`；可以通过 `CONFIG_PATH` / `PERSONA_PATH` 环境变量指定其他路径。`tts.ref_audio` 的相对路径以 `backend/` 为基准。
 
 ### `.env`
 
@@ -116,11 +123,19 @@ cp .env.example .env
 
 声纹和 KWS 阈值只是初始值，应使用真实麦克风、房间和用户录音进行校准。不要提交包含真实密码或私有服务信息的 `config.yaml`、`.env`。
 
+### `frontend/.env`
+
+前端构建期配置位于 `frontend/.env`（模板 `frontend/.env.example`），由 Vite 以 `VITE_` 前缀注入。Vite 在构建期内联这些值，生产环境改值需重新 `build`；开发服务器会自动读取。包括：
+
+- `VITE_API_PROXY_TARGET`：Vite dev server 把 `/api/*` 代理到的 FastAPI 地址（默认 `http://127.0.0.1:8000`）
+- `VITE_VAD_*`：Silero VAD 的起停阈值与时长（`START_THRESHOLD`、`END_THRESHOLD`、`END_SILENCE_MS`、`MIN_SPEECH_MS`、`PRE_ROLL_MS`、`MAX_UTTERANCE_MS`）
+- `VITE_POST_REPLY_ACTIVE_SECONDS`：回复播完后延长会话活跃窗口的秒数，需与 `backend/persona.yaml` 的 `assistant.active_window_seconds` 保持一致
+
 ## 运行
 
 ### 1. 启动 PostgreSQL、声纹与 KWS 服务
 
-`compose.yaml` 自带专属 PostgreSQL（宿主机端口 5433，避开其他项目的 5432）、声纹与 KWS 服务。先在 `.env` 里设置 `POSTGRES_PASSWORD`（需与 `config.yaml` 的 `database.postgresql.password` 一致），然后：
+`compose.yaml` 自带专属 PostgreSQL（宿主机端口 5433，避开其他项目的 5432）、声纹与 KWS 服务。先在 `.env` 里设置 `POSTGRES_PASSWORD`（需与 `backend/config.yaml` 的 `database.postgresql.password` 一致），然后：
 
 ```bash
 docker compose up -d --build
@@ -140,7 +155,7 @@ curl http://127.0.0.1:8002/health  # voiceprint
 - [独立关键词唤醒服务](docs/kws-service.md)
 - [本地声纹与用户服务](docs/voiceprint-service.md)
 
-如果不使用声学 KWS，可在 `config.yaml` 中设置：
+如果不使用声学 KWS，可在 `backend/config.yaml` 中设置：
 
 ```yaml
 services:

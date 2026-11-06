@@ -15,7 +15,9 @@ import {
 import { playTts, stopPlayback } from "./ttsPlayer.js";
 import { startVad, stopVad, releaseSharedStream } from "./vad.js";
 
-const POST_REPLY_ACTIVE_SECONDS = 20;
+// Tunable via frontend/.env (VITE_POST_REPLY_ACTIVE_SECONDS); keep in sync with
+// assistant.active_window_seconds in backend/config.yaml.
+const POST_REPLY_ACTIVE_SECONDS = Number(import.meta.env.VITE_POST_REPLY_ACTIVE_SECONDS ?? 20);
 
 const status = ref("idle"); // idle | listening | finishing | error | done
 const statusText = ref("未开始");

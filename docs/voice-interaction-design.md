@@ -85,7 +85,7 @@ VAD 在 `onSpeechEnd(audio)` 产生完整 16kHz float32 PCM 片段，前端将�
 
 免手持模式识别到环境人声后，文本先完成声纹与参与资格校验，再由决策模型结合完整交互上下文决定是否面向 AI 及是否回应。VAD→ASR 后送入决策模型的决策状态按架构图的数据模型组装：
 
-- `agent`：角色模型（AgentProfile），来自 `config.yaml` 的 `agent` 段（`name` / `role` / `persona`），让决策模型知道“助手是谁”。进程内 direct-LLM Agent 在 `conversation_agent.SYSTEM_PROMPT` 里另有一份人设，这里只用于交互判断。
+- `agent`：角色模型（AgentProfile），来自 `persona.yaml` 的 `agent` 段（`name` / `role` / `persona`），让决策模型知道“助手是谁”。进程内 direct-LLM Agent 在 `conversation_agent.SYSTEM_PROMPT` 里另有一份人设，这里只用于交互判断。
 - `current_message`：本轮 ASR 文本。
 - `speaker`：声纹身份（`speaker_id`、显示名、参与人编号、是否参与人）。
 - `session`：会话模型，含 `active`、`participant_count`、`topics`（当前话题列表）与 `recent_messages`（最近五条真实用户/助理消息）。
@@ -104,7 +104,7 @@ VAD 在 `onSpeechEnd(audio)` 产生完整 16kHz float32 PCM 片段，前端将�
 - 姐姐
 - 小助手
 
-由于 ASR 可能把“志玲”识别成“志宁”，可在 `config.yaml` 中加入常见误识别词。
+由于 ASR 可能把“志玲”识别成“志宁”，可在 `persona.yaml` 中加入常见误识别词。
 
 门控实现：
 
@@ -180,7 +180,7 @@ ASR 转写
 “旁边的人在聊天”             → 未命中打断词，继续播放且不回复
 ```
 
-打断正则在 `config.yaml` 的 `assistant.interrupt_patterns` 配置。默认包括：
+打断正则在 `persona.yaml` 的 `assistant.interrupt_patterns` 配置。默认包括：
 
 - 等一下、等下、等一等、等会儿、稍等一下
 - 停一下、停一停、暂停一下、先停一下
@@ -291,7 +291,7 @@ Breeze-TTS-2 的参考音频要求：
 - 单一说话人；
 - `ref_text` 与参考音频逐字一致。
 
-当前模式属于 Voice Direction：参考音频锁定说话人身份，direct-LLM Agent 为每条回复生成的 `instruction` 控制语气、速度和情绪。该值沿 `/api/chat` → 前端消息 → `/api/tts` 传递；缺失时回退到 `config.yaml` 的 `tts.prompt`。`cfg_scale` 由 `tts.cfg_scale` 配置，默认使用官方建议值 `4` 以增强 instruction 遵循度。
+当前模式属于 Voice Direction：参考音频锁定说话人身份，direct-LLM Agent 为每条回复生成的 `instruction` 控制语气、速度和情绪。该值沿 `/api/chat` → 前端消息 → `/api/tts` 传递；缺失时回退到 `persona.yaml` 的 `tts.prompt`。`cfg_scale` 由 `persona.yaml` 的 `tts.cfg_scale` 配置，默认使用官方建议值 `4` 以增强 instruction 遵循度。
 
 ## 8. Session 管理
 

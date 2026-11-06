@@ -64,7 +64,7 @@ curl http://127.0.0.1:8003/health
 
 ## 可选与移除
 
-在根目录 `config.yaml` 中关闭：
+在 `backend/config.yaml` 中关闭：
 
 ```yaml
 services:

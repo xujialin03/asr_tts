@@ -91,7 +91,7 @@ buffer:
 
 # 交互决策模型：OpenAI 兼容生成式模型，判断“是否面向 AI / 是否回应”。
 decision_model:
-  base_url: http://mo.sy.cn:8000/v1
+  base_url: http://127.0.0.1:8000/v1
   model: qwen3.6-35b-awq
   # api_key: ""
   timeout_seconds: 8.0
@@ -118,7 +118,7 @@ direct_llm:
 # Token 等同遥操与推理控制权限：写在 gitignored 的 config.yaml 里，或用环境变量 TELEOP_MCP_TOKEN。
 teleop:
   enabled: false
-  url: http://192.168.200.30:8791/mcp
+  url: http://127.0.0.1:8791/mcp
   token: ""
   timeout_seconds: 30
 

@@ -10,13 +10,20 @@
 
 import { MicVAD } from "@ricky0123/vad-web";
 
+// Tunable via frontend/.env (VITE_VAD_*); falls back to the shipped defaults.
+// SAMPLE_RATE is fixed at the ASR wire format and intentionally not overridable.
+const num = (value, fallback) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+
 const SAMPLE_RATE = 16000;
-const START_THRESHOLD = 0.5;
-const END_THRESHOLD = 0.45;
-const END_SILENCE_MS = 750;
-const MIN_SPEECH_MS = 250;
-const PRE_ROLL_MS = 800;
-const MAX_UTTERANCE_MS = 15000;
+const START_THRESHOLD = num(import.meta.env.VITE_VAD_START_THRESHOLD, 0.5);
+const END_THRESHOLD = num(import.meta.env.VITE_VAD_END_THRESHOLD, 0.45);
+const END_SILENCE_MS = num(import.meta.env.VITE_VAD_END_SILENCE_MS, 750);
+const MIN_SPEECH_MS = num(import.meta.env.VITE_VAD_MIN_SPEECH_MS, 250);
+const PRE_ROLL_MS = num(import.meta.env.VITE_VAD_PRE_ROLL_MS, 800);
+const MAX_UTTERANCE_MS = num(import.meta.env.VITE_VAD_MAX_UTTERANCE_MS, 15000);
 const PRE_ROLL_SAMPLES = SAMPLE_RATE * (PRE_ROLL_MS / 1000);
 
 let vad = null;
