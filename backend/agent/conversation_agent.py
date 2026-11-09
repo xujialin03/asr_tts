@@ -34,6 +34,15 @@ logger = logging.getLogger("uvicorn.error")
 class VoiceConversationAgent:
     """Direct LLM agent scoped to one admitted voice turn at a time."""
 
+    def _persona_block(self) -> str:
+        # Persona prose and behavioral habits both come from the loaded persona
+        # package (personas/<id>.md sections). The scaffold in agent_system.md
+        # is shared across every persona.
+        parts = [config.AGENT_PROSE] if config.AGENT_PROSE else []
+        if config.AGENT_BEHAVIOR:
+            parts.append("行为习惯：\n" + "\n".join(f"- {h}" for h in config.AGENT_BEHAVIOR))
+        return "\n\n".join(parts)
+
     def _system_message(self) -> str:
         aliases = "、".join(f"“{word}”" for word in config.WAKE_WORDS if word)
         # Each skill owns both its action contract and its usage rule; the agent
@@ -52,6 +61,7 @@ class VoiceConversationAgent:
             skill_rules.append(teleop_skill.TeleopMCPSkill.usage_rule())
         return prompts.load("agent_system").format(
             agent_name=config.AGENT_NAME,
+            persona_block=self._persona_block(),
             wake_word_aliases=aliases or "任何 ASR 对你名字的近音转写",
             skills=json.dumps(skill_defs, ensure_ascii=False, separators=(",", ":"), indent=1),
             skill_rules="\n".join(skill_rules),

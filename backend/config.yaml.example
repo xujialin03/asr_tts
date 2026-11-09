@@ -1,4 +1,15 @@
-# Copy to config.yaml at the repo root and fill in your service addresses.
+# Copy to backend/config.yaml and fill in your service addresses.
+#
+# This file holds infrastructure + the interaction state machine — the parts that
+# generally stay the same when you swap the assistant. The character itself lives
+# in a persona package: backend/personas/<id>.yaml (name, wake words, voice,
+# habits) + <id>.md (style prose). Set persona.id below to choose one; to make an
+# entirely different assistant, add a new package and point at it.
+
+# 角色包指针：加载 backend/personas/<id>.yaml + <id>.md。换人改这里即可。
+persona:
+  id: zhi-ling
+
 services:
   asr:
     # OpenAI-compatible ASR gateway. Provide either base_url (preferred, with
@@ -34,24 +45,9 @@ database:
     user: qwen3_asr
     password: change-me
 
-# 角色模型（AgentProfile）：注入决策模型交互判断，让模型知道“助手是谁”。
-# 进程内 direct-LLM agent 另有一份 SYSTEM_PROMPT 人设；这里只用于“是否面向 AI / 是否回应”的判断。
-agent:
-  name: 志玲
-  role: 语音助理
-  persona: "你叫志玲，是一名语音助理，正在多人语音房间里通过麦克风听取用户发言，判断用户是否在对你说话。"
-
-assistant:
-  wake_words:
-    - 志玲
-    - 志玲姐姐
-    - 志宁
-    - 志凌
-    - 诗林
-    - 志林
-    - 姐姐
-    - 小助手
-  active_window_seconds: 20
+# 交互状态机旋钮：换角色一般不变。唤醒词跟角色走（personas/<id>.yaml），
+# 这里只放打断正则、活跃窗口、续问兜底线索。
+interaction:
   # AI 播放时，只有 ASR 文本命中这些正则才触发打断。
   interrupt_patterns:
     - "等(?:一)?下"
@@ -61,6 +57,7 @@ assistant:
     - "先别说(?:了)?"
     - "别说(?:了)?"
     - "打住"
+  active_window_seconds: 20
   # 延续性兜底：决策模型判“面向AI但不回应”时，若文本命中这些疑问/延续线索，
   # 且参与人在活跃窗口内、窗口里有助理上一轮回复，则兜底进入回复流程。
   followup_markers:
@@ -100,8 +97,8 @@ decision_model:
   enable_thinking: false
   max_retries: 3
 
-# 对话回复由进程内 direct-LLM agent 提供（backend/conversation_agent.py），
-# 调用下面的 OpenAI 兼容模型。
+# 对话回复由进程内 direct-LLM agent 提供（backend/agent/conversation_agent.py），
+# 调用下面的 OpenAI 兼容模型。人设来自 persona 包，不在这里。
 direct_llm:
   base_url: http://127.0.0.1:9090/v1
   model: your-model-id
@@ -121,13 +118,3 @@ teleop:
   url: http://127.0.0.1:8791/mcp
   token: ""
   timeout_seconds: 30
-
-tts:
-  # direct-LLM agent 会为每条回复生成动态 instruction；prompt 仅在未返回时作为兜底。
-  prompt: "用温柔、自然、亲切的语气表达，语速适中。"
-  # instruction 遵循强度；Breeze-TTS-2 Voice Direction 推荐使用 4。
-  cfg_scale: 4
-  # 固定参考音频（zero-shot 音色克隆），用于锁定音色。路径相对 backend/ 目录。
-  # ref_text 是参考音频对应的文字，可用 ASR 服务转写得到。
-  ref_audio: assets/ref_voice.wav
-  ref_text: "参考音频对应的文字内容"

@@ -1,10 +1,17 @@
-"""Load config from two YAML files co-located in the backend directory.
+"""Load config from a deployment file plus a per-character persona package.
 
 config.yaml holds system/infrastructure settings (service addresses, database,
-LLM endpoints, teleop, VAD buffer). persona.yaml holds the character profile
-(name, wake/interrupt words, TTS voice). Both live beside this module, so the
-backend owns its configuration end to end. All public ``config.XXX`` names are
-unchanged regardless of split.
+LLM endpoints, teleop) and the interaction state-machine knobs (interrupt regex,
+active window, follow-up gate, VAD buffer) — things that generally stay the same
+when you swap the assistant.
+
+The character lives in a persona package: ``personas/<id>.yaml`` holds only the
+machine parameters (name, wake words, voice) and ``personas/<id>.md`` holds all
+persona prose — the decision-model one-liner (under ``## 决策摘要``), style, and
+behavioral habits. Changing how the assistant talks is a single-file edit to the
+.md. config.yaml's ``persona.id`` selects which package loads; switching to an
+entirely different assistant means pointing at a new package. All public
+``config.XXX`` names are preserved regardless of split.
 """
 
 from __future__ import annotations
@@ -15,19 +22,83 @@ from pathlib import Path
 
 import yaml
 
-# backend/config.py -> config.yaml/persona.yaml sit next to the module.
 _BACKEND_DIR = Path(__file__).resolve().parent
 _CONFIG_PATH = os.getenv("CONFIG_PATH", str(_BACKEND_DIR / "config.yaml"))
-_PERSONA_PATH = os.getenv("PERSONA_PATH", str(_BACKEND_DIR / "persona.yaml"))
+_PERSONAS_DIR = Path(os.getenv("PERSONAS_DIR", str(_BACKEND_DIR / "personas")))
 
 
-def _load(path: str) -> dict:
+def _load(path) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
 
 
+_MD_KEY_LINE = re.compile(r"^-\s*(type|role|pronoun)\s*[:：]\s*(.+)$")
+
+
+def _split_md_sections(text: str) -> tuple[str, str, list[str], str, str, str]:
+    """Parse persona .md into (summary, prose, behavior, type, role, pronoun).
+
+    ``## 决策摘要`` feeds the decision model (one line); ``## 行为习惯`` becomes
+    the bullet list appended to the conversation system prompt; ``## 角色定位``
+    carries machine-readable ``- type:`` / ``- role:`` / ``- pronoun:`` lines
+    (consumed by the decision-model state) while its free text stays in the
+    prose. Every other section passes through verbatim.
+    """
+    summary = ""
+    behavior: list[str] = []
+    type_ = ""
+    role = ""
+    pronoun = ""
+    prose_parts: list[str] = []
+    section = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("## "):
+            heading = line[3:].strip()
+            section = heading
+            continue
+        if line.startswith("# "):
+            section = None
+            continue
+        if section == "决策摘要":
+            if line:
+                summary = line
+        elif section == "行为习惯":
+            if line.startswith(("-", "*")):
+                behavior.append(line.lstrip("-*").strip())
+        elif section == "角色定位":
+            if key := _MD_KEY_LINE.match(line):
+                which, value = key.group(1), key.group(2).strip()
+                if which == "type":
+                    type_ = value
+                elif which == "role":
+                    role = value
+                else:
+                    pronoun = value
+            elif line:
+                prose_parts.append(line)
+        elif line:
+            prose_parts.append(f"{section}：{line}" if section else line)
+    return summary, "\n\n".join(prose_parts), behavior, type_, role, pronoun
+
+
 _cfg = _load(_CONFIG_PATH)
-_persona = _load(_PERSONA_PATH)
+
+# Persona package: selected by config.yaml persona.id. PERSONA_PATH overrides the
+# .yaml path only (used by tests); the .md is taken from the same stem.
+_persona_id = str(_cfg.get("persona", {}).get("id", "zhi-ling"))
+_persona_path = (
+    Path(os.environ["PERSONA_PATH"])
+    if os.getenv("PERSONA_PATH")
+    else _PERSONAS_DIR / f"{_persona_id}.yaml"
+)
+_persona = _load(_persona_path)
+_persona_md_path = _persona_path.with_suffix(".md")
+AGENT_PERSONA, AGENT_PROSE, AGENT_BEHAVIOR, AGENT_TYPE, AGENT_ROLE, AGENT_PRONOUN = (
+    _split_md_sections(_persona_md_path.read_text(encoding="utf-8"))
+    if _persona_md_path.exists()
+    else ("", "", [], "", "", "")
+)
 
 
 def _url(svc: dict) -> str:
@@ -81,22 +152,26 @@ TELEOP_ENABLED = bool(_teleop.get("enabled", False)) and bool(
     TELEOP_MCP_URL and TELEOP_MCP_TOKEN
 )
 
-_agent = _persona["agent"]
-AGENT_NAME = _agent["name"]
-AGENT_ROLE = _agent["role"]
-# Persona injected into the decision-model state so the model knows who the
-# assistant is when judging whether a turn is addressed to it.
-AGENT_PERSONA = " ".join(str(_agent["persona"]).split())
+# ---- character identity (from the persona package) ----
+AGENT_ID = _persona_id
+AGENT_NAME = _persona["name"]
+# AGENT_PERSONA (one line, from the md's ## 决策摘要) feeds the decision model;
+# AGENT_ROLE / AGENT_PRONOUN (md's ## 角色定位 key lines) feed the decision state;
+# AGENT_PROSE + AGENT_BEHAVIOR (from the md) feed the conversation agent.
 
-_assistant = _persona["assistant"]
-WAKE_WORDS = _assistant["wake_words"]
+# A speaker joins an active session only by a wake word. Names double as wake
+# words, so the list travels with the persona package, not the infra config.
+WAKE_WORDS = _persona["wake_words"]
+
+# ---- interaction state machine (from config.yaml, survives a persona swap) ----
+_interaction = _cfg.get("interaction", {})
 # Continuation-fallback gate: when the decision model marks a participant turn
 # as addressed to the assistant but chooses not to respond, we still reply if the utterance looks
 # like a follow-up question. Markers are interrogative/continuation cues; finals
 # are sentence-final particles that usually signal a question.
-FOLLOWUP_MARKERS = _assistant["followup_markers"]
-FOLLOWUP_SENTENCE_FINALS = _assistant["followup_sentence_finals"]
-ACTIVE_WINDOW_SECONDS = float(_assistant.get("active_window_seconds", 20))
+FOLLOWUP_MARKERS = _interaction.get("followup_markers", [])
+FOLLOWUP_SENTENCE_FINALS = _interaction.get("followup_sentence_finals", [])
+ACTIVE_WINDOW_SECONDS = float(_interaction.get("active_window_seconds", 20))
 
 # Input buffer: VAD pauses can split one utterance into several ASR segments.
 # When the decision model flags a segment as an incomplete fragment, we hold it
@@ -109,17 +184,18 @@ BUFFER_MAX_SEGMENTS = int(_buffer["max_segments"])
 BUFFER_MAX_CHARS = int(_buffer["max_chars"])
 INTERRUPT_PATTERNS = [
     re.compile(pattern, re.IGNORECASE)
-    for pattern in _assistant["interrupt_patterns"]
+    for pattern in _interaction.get("interrupt_patterns", [])
 ]
 
-_tts = _persona["tts"]
-TTS_PROMPT = _tts["prompt"]
-TTS_CFG_SCALE = max(1.0, min(float(_tts["cfg_scale"]), 10.0))
-TTS_REF_TEXT = _tts["ref_text"]
+# ---- voice identity (from the persona package's voice section) ----
+_voice = _persona.get("voice", {})
+TTS_PROMPT = _voice.get("prompt", "")
+TTS_CFG_SCALE = max(1.0, min(float(_voice.get("cfg_scale", 4)), 10.0))
+TTS_REF_TEXT = _voice.get("ref_text", "")
 
 # ref_audio is stored relative to the backend dir (e.g. assets/ref_voice.wav).
-_ref = _tts["ref_audio"]
-TTS_REF_AUDIO = str(Path(__file__).resolve().parent / _ref) if _ref else ""
+_ref = _voice.get("ref_audio", "")
+TTS_REF_AUDIO = str(_BACKEND_DIR / _ref) if _ref else ""
 
 # Interaction decision model: an OpenAI-compatible generative model that judges
 # whether a turn is addressed to the assistant and whether to reply now.

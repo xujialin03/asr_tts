@@ -56,7 +56,7 @@ FastAPI backend
 ## 目录结构
 
 ```text
-backend/              FastAPI 后端、direct-LLM 对话 Agent 和上游服务代理；含 config.yaml / persona.yaml
+backend/              FastAPI 后端、direct-LLM 对话 Agent 和上游服务代理；含 config.yaml 与 personas/<id>.{yaml,md}
 frontend/             Vue 3 + Vite 前端；含 .env（VITE_* 构建期配置）
 voiceprint-service/   CAM++ 声纹识别与用户管理服务
 kws-service/          sherpa-onnx 关键词唤醒服务
@@ -94,21 +94,21 @@ cp .env.example .env
 - `services.voiceprint`：本地声纹服务地址
 - `services.kws`：KWS 地址、启用状态与失败降级策略
 - `database.postgresql`：项目使用的 PostgreSQL 连接信息
-- `agent`：角色模型（AgentProfile），注入决策模型交互判断，让模型知道"助手是谁"；进程内 direct-LLM Agent 另有一份 `conversation_agent.SYSTEM_PROMPT` 人设
-- `assistant`：唤醒词、连续对话窗口和打断正则
+- `persona.id`：选择加载哪个角色包（见下）
+- `interaction`：交互状态机旋钮——`interrupt_patterns`（打断正则）、`active_window_seconds`（连续对话窗口）、`followup_markers/finals`（续问兜底线索）
+- `buffer`：VAD 拼句缓冲区
 - `decision_model`：交互决策模型地址、模型名、超时、思考开关和重试次数
 - `direct_llm`：对话 Agent 使用的 OpenAI 兼容聊天模型（`base_url`、`model`、`api_key`、`timeout_seconds`、`max_tokens`、`temperature`、`enable_thinking`）
 - `teleop`：LeRobot SO101 局域网 MCP（`url`/`token`/`enabled`/`timeout_seconds`），同服务暴露 9 个工具（4 遥操 + 4 推理 + 1 双摄视觉问答），`enabled=true` 且 token 非空时以 `teleop.*` 技能注入系统提示词，由进程内 direct-LLM Agent 调用；token 写进 gitignored 的 `config.yaml`，或用环境变量 `TELEOP_MCP_TOKEN`
 
-### `backend/persona.yaml`
+### `backend/personas/<id>.{yaml,md}`
 
-角色档案（与基建配置解耦，可按角色替换），位于 `backend/`，包括：
+角色包：一个角色 = 同名两个文件，`config.yaml` 的 `persona.id` 选一个。**换人 = 改 id + 新建一个包**，基建配置不动。
 
-- `agent`：角色模型（AgentProfile），注入决策模型交互判断，让模型知道"助手是谁"；进程内 direct-LLM Agent 另有一份 `conversation_agent.SYSTEM_PROMPT` 人设
-- `assistant`：唤醒词、连续对话窗口和打断正则
-- `tts`：对话 Agent 未返回动态语气时的兜底提示词、`cfg_scale`、参考音频及其文本
+- `<id>.yaml`（只有程序参数）：`name`、`wake_words`（名字即唤醒词，含同音误识别）、`voice`（音色兜底 `prompt`、`ref_audio`、`ref_text`、`cfg_scale`）
+- `<id>.md`（人设的唯一出处）：`## 角色定位`（含 `- role:` / `- pronoun:` 两行机器可读字段 + 一段定位描述）、`## 决策摘要`（一行，喂决策模型）、性格/说话风格/情绪表达/与用户关系、`## 行为习惯`（列表，拼进对话提示词）
 
-后端默认读取 `backend/config.yaml` 与 `backend/persona.yaml`；可以通过 `CONFIG_PATH` / `PERSONA_PATH` 环境变量指定其他路径。`tts.ref_audio` 的相对路径以 `backend/` 为基准。
+后端默认读取 `backend/config.yaml` 与 `backend/personas/<persona.id>.{yaml,md}`；可用 `CONFIG_PATH` / `PERSONA_PATH` / `PERSONAS_DIR` 环境变量覆盖路径。`voice.ref_audio` 的相对路径以 `backend/` 为基准。
 
 ### `.env`
 
@@ -129,7 +129,7 @@ cp .env.example .env
 
 - `VITE_API_PROXY_TARGET`：Vite dev server 把 `/api/*` 代理到的 FastAPI 地址（默认 `http://127.0.0.1:8000`）
 - `VITE_VAD_*`：Silero VAD 的起停阈值与时长（`START_THRESHOLD`、`END_THRESHOLD`、`END_SILENCE_MS`、`MIN_SPEECH_MS`、`PRE_ROLL_MS`、`MAX_UTTERANCE_MS`）
-- `VITE_POST_REPLY_ACTIVE_SECONDS`：回复播完后延长会话活跃窗口的秒数，需与 `backend/persona.yaml` 的 `assistant.active_window_seconds` 保持一致
+- `VITE_POST_REPLY_ACTIVE_SECONDS`：回复播完后延长会话活跃窗口的秒数，需与 `backend/config.yaml` 的 `interaction.active_window_seconds` 保持一致
 
 ## 运行
 

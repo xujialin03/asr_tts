@@ -260,6 +260,7 @@ class Session:
         return {
             "agent": {
                 "name": config.AGENT_NAME,
+                "type": config.AGENT_TYPE,
                 "role": config.AGENT_ROLE,
                 "persona": config.AGENT_PERSONA,
             },
