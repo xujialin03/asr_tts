@@ -1,13 +1,13 @@
 # LeRobot SO101 局域网遥操与推理 MCP 接入说明
 
-**版本：v1.3**  
+**版本：v1.5**  
 **适用范围：同一局域网内的 Hermes Agent 设备**
 
 ## 1. 功能简介
 
-本 MCP 服务部署在连接 SO101 主从臂和两路摄像头的 Mac mini 上。局域网内的 Hermes Agent 接入后，可以远程控制遥操，也可以用“任务指令 + 模型是否长驻”启动本机 VLA 推理，还可以针对当前双摄画面向 DeepSeek V4.1 Flash 提问。服务端负责把自然语言任务映射为规范 VLA 提示词、选择对应权重，并自动使用该权重预绑定的 Corrector；调用方不能自行指定或替换 Corrector。
+本 MCP 服务部署在连接 SO101 主从臂和两路摄像头的 Mac mini 上。局域网内的 Hermes Agent 接入后，可以远程控制遥操，也可以用“任务指令 + 模型是否长驻”启动本机抓鸭 VLA 推理或写福字轨迹回放，还可以针对当前双摄画面向 DeepSeek V4.1 Flash 提问。抓鸭任务由服务端把自然语言映射为规范 VLA 提示词、对应权重及该权重预绑定的 Corrector；写福字任务由服务端选择 CV 检查与轨迹回放路径。调用方不能自行指定或替换模型、轨迹或 Corrector。
 
-本次扩展为**新增工具**：原有 4 个遥操工具和 4 个推理工具的名称、参数、默认值和调用方式均未改变，旧接入配置继续有效；已接入的 Hermes 执行 `/reload-mcp` 或重启后即可发现视觉问答工具。
+当前版本已经覆盖遥操、抓鸭 VLA 推理、写福字轨迹回放、真实机械臂状态 WebSocket，以及遥操和推理期间的 Front/Third 双摄实时视频流。原有 4 个遥操工具、4 个推理工具和 1 个视觉问答工具的名称、输入参数、默认值及调用方式均未改变，旧版 MCP 接入配置继续有效。
 
 MCP 服务地址：
 
@@ -25,9 +25,9 @@ http://192.168.200.30:8791/mcp
 | `stop_teleoperation` | 停止遥操，并执行从臂扭矩关闭与状态回读 |
 | `get_teleoperation_status` | 查询运行阶段、PID、参数、主从臂曲线、视频流和看板地址 |
 | `get_joint_curves` | 获取最近 1～120 秒的主臂、从臂六轴时间序列 |
-| `start_inference` | 输入自然语言任务和是否长驻；服务端选择 VLA 权重、规范提示词及该权重预绑定的 Corrector，然后提交推理启动请求 |
+| `start_inference` | 输入自然语言任务和是否长驻；服务端选择抓鸭 VLA/Corrector 或写福字轨迹回放，并返回双摄视频流地址 |
 | `stop_inference` | 停止当前推理并执行硬件清理；长驻模式下可保留模型热加载 |
-| `get_inference_status` | 查询推理阶段、模型、Corrector、长驻和硬件清理状态 |
+| `get_inference_status` | 查询推理阶段、执行类型、模型、Corrector、长驻、硬件清理状态及双摄视频流地址 |
 | `unload_inference_model` | 在任务停止后显式卸载长驻模型 |
 | `ask_camera_vision` | 获取当前 Front/Third 双摄截图，发送给 DeepSeek V4.1 Flash，并返回基于画面的回答；不会移动机械臂 |
 
@@ -52,7 +52,17 @@ mcp_lerobot_teleop_ask_camera_vision
 - `front`：机械臂腕部/第一人称摄像头
 - `third`：场地全景/第三人称摄像头
 
-服务返回两路 MJPEG 实时视频流和 JPEG 快照地址。
+服务返回两路 MJPEG 实时视频流和 JPEG 快照地址。遥操和推理使用同一组只读媒体路由：
+
+```text
+/streams/front.mjpg
+/streams/third.mjpg
+/camera/front.jpg
+/camera/third.jpg
+/dashboard
+```
+
+调用方不应自行拼接 Token，应使用 `start_teleoperation`、`get_teleoperation_status`、`start_inference` 或 `get_inference_status` 返回的 `streams` 和 `dashboard_url`。遥操或推理进程是唯一摄像头所有者；HTTP/MJPEG 服务只读取共享帧，不重复打开摄像头或机械臂串口。推理运行时以约 10 Hz 发布共享帧。
 
 ### 3.2 主从臂六轴
 
@@ -66,6 +76,34 @@ gripper
 ```
 
 综合看板同时显示两路视频、主臂六轴实线、从臂六轴虚线和当前运行状态。
+
+### 3.3 机械臂状态 WebSocket
+
+状态流地址：
+
+```text
+ws://192.168.200.30:8766/
+```
+
+该服务兼容 `lance_test/follower_angle_ws.py` 的 `hello`、`angles`、`config` 和 `ping/pong` 消息。它自身不会打开串口、摄像头、改变扭矩或发送动作；机械臂数据由当前唯一的硬件控制进程发布，因此不会与遥操、录制或推理争抢从臂串口。
+
+数据来源字段：
+
+- `source="teleoperation"`：遥操；
+- `source="recording"`：训练数据录制；
+- `source="inference"`：抓鸭 VLA 推理或写福字轨迹回放；
+- `stale=true`：当前数据已超过 2 秒没有更新，不能当作实时状态。
+
+每条 `angles` 消息包含从臂六轴 `joints`，并附带主臂 `leader`、`velocity`、`load`、`voltage`、`temperature`、`hz`、`lat_ms`、`source`、`stale` 和 `age_ms`。速度、负载、电压和温度由当前硬件所有者以 1Hz 低频读取，WebSocket 按客户端配置的 1～50Hz 推送最新状态。
+
+客户端可发送：
+
+```json
+{"type":"config","hz":10}
+{"type":"ping"}
+```
+
+离线模型训练本身不连接机械臂，因此不会产生新的硬件状态；此时 WebSocket 仍可连接，但最近一帧会标记为 `stale=true`。
 
 ## 4. Hermes Agent 接入
 
@@ -193,7 +231,7 @@ Tools discovered: 9
 
 停止流程会优先正常中断；必要时逐级终止进程，并执行从臂扭矩关闭和回读验证。
 
-### 5.6 启动 VLA 推理
+### 5.6 启动推理（抓鸭或写福字）
 
 `start_inference` 只接受两个输入，其中 `resident` 可省略并默认为 `false`：
 
@@ -221,7 +259,18 @@ Hermes 自然语言示例：
 }
 ```
 
-上述 `vla_prompt`、`model_id` 和 `corrector_id` 是服务端解析结果，不是客户端输入参数。Corrector 与权重在服务端注册表中预先绑定；客户端不能传入 `model_id`、`task` 或 `corrector_id` 覆盖绑定。当前只部署了紫鸭入盒权重，不支持的任务会明确报错，不会猜测权重或错误启动机械臂。
+上述 `vla_prompt`、`model_id` 和 `corrector_id` 是服务端解析结果，不是客户端输入参数。Corrector 与权重在服务端注册表中预先绑定；客户端不能传入 `model_id`、`task` 或 `corrector_id` 覆盖绑定。不支持的任务会明确报错，不会猜测权重或错误启动机械臂。
+
+写福字示例：
+
+```json
+{
+  "instruction": "写个福字",
+  "resident": false
+}
+```
+
+写福字会解析为 `writing-fu-cv-replay` / `trajectory_replay`，先进行纸张视觉检查与位置补偿，再回放左上区域起笔的训练轨迹。该路径不加载 VLA，也不启用 Corrector；当纸张不可识别、起点不匹配、补偿超过可信范围或初始姿态误差超过保护阈值时会拒绝执行。
 
 `start_inference` 返回统一状态值 `start_status` 和 `inference_start_accepted` 反馈。通常刚提交时为 `"queued"`；若 worker 已立即处理，也可能直接返回 `loading`、`warming` 等真实阶段。它表示启动请求已进入推理程序，并回传解析后的提示词、模型、Corrector 和长驻设置；这不等同于模型已完成加载或机械臂已经开始运动，可继续调用 `get_inference_status` 查看 `loading`、`warming`、`connecting`、`predicting`、`executing` 等阶段。
 
@@ -234,7 +283,14 @@ Hermes 自然语言示例：
     "model_id": "duck-purple-100000",
     "corrector_id": "duck-corrector-b",
     "resident": false
-  }
+  },
+  "streams": {
+    "front_mjpeg": "http://192.168.200.30:8791/streams/front.mjpg?token=<由服务返回>",
+    "third_mjpeg": "http://192.168.200.30:8791/streams/third.mjpg?token=<由服务返回>",
+    "front_snapshot": "http://192.168.200.30:8791/camera/front.jpg?token=<由服务返回>",
+    "third_snapshot": "http://192.168.200.30:8791/camera/third.jpg?token=<由服务返回>"
+  },
+  "dashboard_url": "http://192.168.200.30:8791/dashboard?token=<由服务返回>"
 }
 ```
 
@@ -255,7 +311,19 @@ Hermes 自然语言示例：
 
 推理和遥操互斥：任一模式正在占用硬件时，另一模式的启动请求会被拒绝。
 
-### 5.9 双摄视觉问答
+`start_inference`、`get_inference_status`、`stop_inference` 和 `unload_inference_model` 的结果均包含 `streams` 与 `dashboard_url`，调用方可以在任务启动后直接取得当前双摄地址。视频流由推理硬件进程已经采集的画面生成，不会额外创建机械臂或摄像头实例。
+
+### 5.9 查看实时双摄视频
+
+推荐直接打开工具返回的 `dashboard_url`，或分别使用：
+
+- `streams.front_mjpeg`：腕部/第一人称 MJPEG；
+- `streams.third_mjpeg`：场地/第三人称 MJPEG；
+- `streams.front_snapshot`、`streams.third_snapshot`：当前 JPEG 快照。
+
+视频 URL 包含鉴权参数，不要转发到公开群聊、日志或代码仓库。多个观看客户端不会新增串口或摄像头所有者，但会增加网络和 JPEG 分发负载。任务停止后共享帧不再更新，不能把停止前的最后一帧当作实时画面。
+
+### 5.10 双摄视觉问答
 
 `ask_camera_vision` 只接受一个参数 `question`：
 
@@ -276,7 +344,7 @@ Hermes 自然语言示例：
 - `front`：机械臂腕部/第一人称截图；
 - `third`：场地全景/第三人称截图。
 
-遥操运行时复用遥操进程发布的新鲜画面；推理运行时复用当前推理录像中的同序号双摄画面；设备空闲时只临时打开摄像头采集一对截图，随后立即释放并删除临时截图。若摄像头已被任务占用但没有可用的新鲜成对画面，调用会明确失败，不会再打开一组摄像头。
+遥操运行时复用遥操进程发布的新鲜画面；推理运行时复用推理硬件进程发布的共享双摄画面；设备空闲时只临时打开摄像头采集一对截图，随后立即释放并删除临时截图。若摄像头已被任务占用但没有可用的新鲜成对画面，调用会明确失败，不会再打开一组摄像头。
 
 返回示例：
 
@@ -318,7 +386,7 @@ http://192.168.200.30:8791/healthz
 健康响应示例：
 
 ```json
-{"ok": true, "server": "lerobot-teleop", "version": "1.3.0"}
+{"ok": true, "server": "lerobot-teleop", "version": "1.3.4"}
 ```
 
 ## 8. 常见问题
@@ -348,7 +416,7 @@ Bearer <真实TOKEN>
 
 ### 8.4 视频地址无法访问
 
-视频和看板地址带鉴权参数，必须使用 MCP 最新返回的完整地址。旧地址或缺少 Token 的地址无法访问。
+视频和看板地址带鉴权参数，必须使用 MCP 最新返回的完整地址。旧地址或缺少 Token 的地址无法访问。若任务已经停止，最后一帧可能仍存在，但它不再代表实时视频；重新启动遥操或推理后再获取最新地址和状态。
 
 ### 8.5 推理任务无法匹配
 
@@ -364,13 +432,14 @@ Bearer <真实TOKEN>
 
 ## 9. 当前部署信息
 
-- 部署版本：`v0.9.0-mcp-vision`
+- 推理运行时版本：`v0.11.5-dual-camera-stream`
 - MCP协议验证：Hermes原生客户端和 mcporter 均通过
-- 服务端口：`8791`
-- MCP服务版本：`1.3.0`
+- MCP服务端口：`8791`
+- 状态WebSocket：`ws://192.168.200.30:8766/`
+- MCP服务版本：`1.3.4`
 - 工具数量：9（4个遥操工具 + 4个推理工具 + 1个双摄视觉问答工具）
-- 当前设计：PI0.5推理、录制和遥操互斥；自然语言任务在服务端映射为规范提示词和权重，Corrector仅按权重预绑定关系启用；视觉问答复用新鲜双摄画面且不控制机械臂
+- 当前设计：抓鸭 VLA、写福字轨迹回放、录制和遥操互斥；当前唯一硬件所有者向共享文件发布真实电机状态和双摄帧，WebSocket 与 MJPEG 服务只读取共享数据，不重复打开串口或摄像头；抓鸭任务使用服务端映射的规范提示词、权重及预绑定 Corrector，写福字任务使用 CV 检查和轨迹回放且不加载 VLA；视觉问答复用新鲜双摄画面且不控制机械臂
 
 ---
 
-**文档说明：** 本文可发给接入方；真实 Bearer Token 请通过单独的安全渠道提供。
+**文档说明：** v1.5，更新于 2026-11-11。本文可发给接入方；真实 Bearer Token 请通过单独的安全渠道提供。
