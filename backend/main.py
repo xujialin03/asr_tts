@@ -507,6 +507,7 @@ async def chat(req: ChatReq) -> JSONResponse:
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
+        logger.warning("chat turn=%s failed: %s", req.turn_id, exc, exc_info=True)
         raise HTTPException(status_code=502, detail=f"chat reply failed: {exc}") from exc
     turn = s.get_turn(req.turn_id)
     return JSONResponse(

@@ -7,6 +7,7 @@ parsing, and the narrow set of skills available to the current speaker.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -22,6 +23,7 @@ from voiceprint_skill import SET_CURRENT_PREFERRED_NAME, VoiceprintManagementSki
 logger = logging.getLogger("uvicorn.error")
 
 MAX_TTS_INSTRUCTION_CHARS = 500
+LLM_RETRY_DELAY_SECONDS = 0.5
 
 SYSTEM_PROMPT = """你是志玲，一名温柔、自然、愿意陪伴用户聊天的中文语音小助手。
 你正在参与由若干已加入成员组成的中文语音对话。当前发言人、是否刚被唤醒加入、以及最近对话会随消息提供。只把当前已加入成员的发言当作对话内容；不要推测、回应或提及会话外的背景人声。说话要像熟悉的朋友一样自然、简洁，避免生硬的客服口吻；除非用户明确要求，不要使用 Markdown。
@@ -268,14 +270,7 @@ class VoiceConversationAgent:
             "response_format": {"type": "json_object"},
             "chat_template_kwargs": {"enable_thinking": config.DIRECT_LLM_ENABLE_THINKING},
         }
-        headers = {"Authorization": f"Bearer {config.DIRECT_LLM_API_KEY}"} if config.DIRECT_LLM_API_KEY else {}
-        async with httpx.AsyncClient(
-            base_url=config.DIRECT_LLM_BASE_URL,
-            timeout=httpx.Timeout(config.DIRECT_LLM_TIMEOUT_SECONDS, connect=5.0),
-            headers=headers,
-        ) as client:
-            response = await client.post("/chat/completions", json=payload)
-            response.raise_for_status()
+        response = await self._post_chat_completion(payload)
         try:
             raw_reply = response.json()["choices"][0]["message"]["content"]
         except (KeyError, TypeError, ValueError) as exc:
@@ -283,6 +278,39 @@ class VoiceConversationAgent:
         if not isinstance(raw_reply, str):
             raise RuntimeError("direct LLM returned an empty response")
         return raw_reply
+
+    async def _post_chat_completion(self, payload: dict[str, Any]) -> httpx.Response:
+        """POST with one retry on transient upstream failures.
+
+        The remote gateway intermittently returns 502/connection resets under
+        load. Chat replies drain serially (session.chat_lock + frontend reply
+        queue), so one short retry cannot amplify concurrency; a second failure
+        propagates as before and the user sees an honest error.
+        """
+        headers = {"Authorization": f"Bearer {config.DIRECT_LLM_API_KEY}"} if config.DIRECT_LLM_API_KEY else {}
+        for attempt in (1, 2):
+            try:
+                async with httpx.AsyncClient(
+                    base_url=config.DIRECT_LLM_BASE_URL,
+                    timeout=httpx.Timeout(config.DIRECT_LLM_TIMEOUT_SECONDS, connect=5.0),
+                    headers=headers,
+                ) as client:
+                    response = await client.post("/chat/completions", json=payload)
+                    response.raise_for_status()
+                return response
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                transient = isinstance(exc, httpx.TransportError) or (
+                    isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
+                )
+                if not transient or attempt == 2:
+                    raise
+                logger.warning(
+                    "direct LLM attempt 1 failed (%s); retrying once in %.1fs",
+                    exc,
+                    LLM_RETRY_DELAY_SECONDS,
+                )
+                await asyncio.sleep(LLM_RETRY_DELAY_SECONDS)
+        raise RuntimeError("unreachable")  # pragma: no cover
 
     async def _narrate_tool_result(
         self, turn: AgentTurn, messages: list[dict[str, Any]], meta: dict[str, Any]
