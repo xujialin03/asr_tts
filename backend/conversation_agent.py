@@ -118,7 +118,8 @@ RESPONSE_CONTRACT = """[DIRECT_LLM_RESPONSE_CONTRACT]
 {"text":"要展示并朗读给用户的完整回复","instruction":"简短中文语气指令","actions":[{"name":"项目技能名","arguments":{}}]}
 
 规则：
-- text 是完整、自然的口语回复。
+- text 是完整、自然的口语回复。这是语音播报，务必短：日常回复控制在 1～2 句、约 40 字以内；只有用户明确要求展开或要转述设备执行结果时才可更长。不要复述用户的话、不要开场寒暄、不要加结尾追问。
+- response_type 为 brief 时只回一句极短确认（10 字以内）。
 - instruction 是简短中文 TTS 语气指令。
 - actions 必须是数组；无动作时为 []。
 - 仅可使用系统消息列出的项目技能；不可虚构技能或传入未定义参数。
@@ -272,11 +273,24 @@ class VoiceConversationAgent:
         }
         response = await self._post_chat_completion(payload)
         try:
-            raw_reply = response.json()["choices"][0]["message"]["content"]
+            data = response.json()
+            raw_reply = data["choices"][0]["message"]["content"]
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("direct LLM returned an invalid chat response") from exc
         if not isinstance(raw_reply, str):
             raise RuntimeError("direct LLM returned an empty response")
+        # llama.cpp-style gateway exposes per-call timings; log them so we can
+        # tell prefill (cache-miss) from decode without guessing.
+        t = data.get("timings") or {}
+        if t:
+            logger.info(
+                "direct LLM prompt_n=%s prefill_ms=%s pred_n=%s decode_ms=%s cache_hit_n=%s",
+                t.get("prompt_n"),
+                round(t.get("prompt_ms", 0)),
+                t.get("predicted_n"),
+                round(t.get("predicted_ms", 0)),
+                t.get("cache_n", 0),
+            )
         return raw_reply
 
     async def _post_chat_completion(self, payload: dict[str, Any]) -> httpx.Response:

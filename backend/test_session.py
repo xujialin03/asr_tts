@@ -1,9 +1,12 @@
 import asyncio
 import array
-import wave
 
+import httpx
+import pytest
+
+import config
 from decision import InteractionDecision
-from session import ChatReply, Session, SpeakerIdentity, _pcm_to_wav
+from session import ChatReply, Session, SpeakerIdentity
 
 
 def _f32(frames):
@@ -11,39 +14,97 @@ def _f32(frames):
     return arr.tobytes()
 
 
-def test_pcm_to_wav_roundtrips_length_and_format():
-    raw = _f32([0.0, 0.5, -0.5, 1.2, -1.5, 0.25])
-    out = _pcm_to_wav(raw)
-    # WAV header is 44 bytes; 6 samples at PCM16 = 12 bytes payload.
-    assert len(out) == 44 + 12
-    import io
+class StubASRClient:
+    """Records calls to the remote ASR service and replays canned responses."""
 
-    with wave.open(io.BytesIO(out), "rb") as wav:
-        assert wav.getnchannels() == 1
-        assert wav.getsampwidth() == 2
-        assert wav.getframerate() == 16000
-        assert wav.getnframes() == 6
-        frames = wav.readframes(6)
-    values = array.array("h", frames).tolist()
-    # Clamped to int16 range, ~32767 scale.
-    assert values[0] == 0
-    assert values[1] == int(0.5 * 32767)
-    assert values[3] == 32767  # 1.2 clamped up to 1.0
-    assert values[4] == -32767  # -1.5 clamped down to -1.0
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    async def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.responses.pop(0)
 
 
-def test_pcm_to_wav_drops_trailing_partial_sample():
-    raw = _f32([0.5, 0.5]) + b"\x01\x02"  # 2 full f32 + 2 stray bytes
-    out = _pcm_to_wav(raw)
-    import io
-
-    with wave.open(io.BytesIO(out), "rb") as wav:
-        assert wav.getnframes() == 2
+def _asr_response(status_code=200, json_body=None):
+    request = httpx.Request("POST", "http://asr.test")
+    return httpx.Response(status_code, json=json_body or {}, request=request)
 
 
-def test_pcm_to_wav_empty():
-    out = _pcm_to_wav(b"")
-    assert len(out) == 44  # header only, zero frames
+ASR_URL = "http://asr.test"
+
+
+@pytest.fixture
+def asr_base_url(monkeypatch):
+    monkeypatch.setattr(config, "ASR_BASE_URL", ASR_URL)
+
+
+def test_transcribe_streams_segment_through_start_chunk_finish(asr_base_url):
+    """The remote Qwen3-ASR service speaks /api/start → /api/chunk → /api/finish."""
+    client = StubASRClient([
+        _asr_response(json_body={"session_id": "remote-1"}),
+        _asr_response(json_body={"language": "Chinese", "text": "你好"}),
+        _asr_response(json_body={"language": "Chinese", "text": "你好世界"}),
+    ])
+    session = Session(id="s")
+    audio = _f32([0.1] * 32000)  # 2 s of float32 mono
+
+    result = asyncio.run(session.transcribe(client, audio))
+
+    assert result == {"language": "Chinese", "text": "你好世界"}
+    assert session.last_asr == result
+    assert [url for url, _ in client.calls] == [
+        f"{ASR_URL}/api/start",
+        f"{ASR_URL}/api/chunk?session_id=remote-1",
+        f"{ASR_URL}/api/finish?session_id=remote-1",
+    ]
+    _, chunk_kwargs = client.calls[1]
+    # Raw float32 goes over the wire untouched — no WAV wrapping, no resampling.
+    assert chunk_kwargs["content"] == audio
+    # The service rejects a body-less Content-Type with 400; octet-stream is required.
+    assert chunk_kwargs["headers"] == {"Content-Type": "application/octet-stream"}
+    _, finish_kwargs = client.calls[2]
+    assert "content" not in finish_kwargs
+
+
+def test_transcribe_trusts_finish_over_partial_chunk_text(asr_base_url):
+    """Partial chunk hypotheses are superseded by /api/finish; trailing whitespace is stripped."""
+    client = StubASRClient([
+        _asr_response(json_body={"session_id": "remote-2"}),
+        _asr_response(json_body={"language": "Chinese", "text": "你好"}),
+        _asr_response(json_body={"language": "Chinese", "text": "你好，世界。  "}),
+    ])
+    session = Session(id="s")
+
+    result = asyncio.run(session.transcribe(client, _f32([0.1] * 100)))
+
+    assert result == {"language": "Chinese", "text": "你好，世界。"}
+
+
+def test_transcribe_finishes_remote_session_when_upstream_errors(asr_base_url):
+    """A failure mid-stream must not leak a half-open remote session."""
+    client = StubASRClient([
+        _asr_response(json_body={"session_id": "remote-3"}),
+        _asr_response(status_code=500, json_body={"detail": "boom"}),
+        _asr_response(json_body={"language": "", "text": ""}),
+    ])
+    session = Session(id="s")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(session.transcribe(client, _f32([0.0] * 100)))
+
+    assert client.calls[-1][0] == f"{ASR_URL}/api/finish?session_id=remote-3"
+
+
+def test_transcribe_raises_when_start_fails(asr_base_url):
+    """No session id means there is nothing to chunk or finish — fail fast."""
+    client = StubASRClient([_asr_response(status_code=503, json_body={"detail": "down"})])
+    session = Session(id="s")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(session.transcribe(client, _f32([0.0] * 100)))
+
+    assert [url for url, _ in client.calls] == [f"{ASR_URL}/api/start"]
 
 
 def identity(speaker_id: str) -> SpeakerIdentity:

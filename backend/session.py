@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import array
-import io
 import logging
 import secrets
 import time
-import wave
 from dataclasses import dataclass, field
 
 import httpx
@@ -19,7 +16,6 @@ from decision import DecisionClient, InteractionDecision, build_decision_client
 
 logger = logging.getLogger("uvicorn.error")
 
-ASR_SAMPLE_RATE = 16000
 TURN_TTL_SECONDS = 300.0
 AUDIO_REF_TTL_SECONDS = 300.0
 MAX_OBSERVED_SPEAKERS = 32
@@ -34,34 +30,6 @@ class ChatReply:
     """An assistant turn's spoken text and its per-reply TTS voice direction."""
     text: str
     instruction: str = ""
-
-
-def _pcm_to_wav(body: bytes) -> bytes:
-    """Wrap raw little-endian float32 mono PCM into a 16 kHz PCM16 WAV.
-
-    The OpenAI-compatible ASR gateway only accepts encoded audio (WAV/MP3/…),
-    not the raw float32 buffer the browser VAD produces.
-    """
-    usable = len(body) - (len(body) % 4)
-    samples = array.array("f")
-    samples.frombytes(body[:usable])
-    pcm16 = array.array("h")
-    for x in samples:
-        if x != x:  # NaN
-            x = 0.0
-        elif x > 1.0:
-            x = 1.0
-        elif x < -1.0:
-            x = -1.0
-        pcm16.append(int(x * 32767))
-
-    out = io.BytesIO()
-    with wave.open(out, "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(ASR_SAMPLE_RATE)
-        wav.writeframes(pcm16.tobytes())
-    return out.getvalue()
 
 
 def _identity_named(display_name: str | None, preferred_name: str | None) -> bool:
@@ -218,19 +186,37 @@ class Session:
 
     # ---- ASR ----
     async def transcribe(self, client: httpx.AsyncClient, body: bytes) -> dict:
-        """Transcribe a complete VAD segment (raw float32 PCM) via the OpenAI-compatible gateway."""
-        wav = _pcm_to_wav(body)
-        headers = {"Authorization": f"Bearer {config.ASR_API_KEY}"} if config.ASR_API_KEY else {}
-        r = await client.post(
-            f"{config.ASR_BASE_URL}/audio/transcriptions",
-            headers=headers,
-            data={"model": config.ASR_MODEL},
-            files={"file": ("utterance.wav", wav, "audio/wav")},
-            timeout=httpx.Timeout(config.ASR_TIMEOUT_SECONDS, connect=10.0),
-        )
-        r.raise_for_status()
-        j = r.json()
-        result = {"language": "", "text": (j.get("text") or "").strip()}
+        """Transcribe a complete VAD segment (raw float32 PCM 16k mono).
+
+        The remote Qwen3-ASR service speaks a session protocol: /api/start opens a
+        session, one /api/chunk carries the whole segment, /api/finish returns the
+        authoritative text. The finish response supersedes any partial chunk hypothesis.
+        """
+        timeout = httpx.Timeout(config.ASR_TIMEOUT_SECONDS, connect=10.0)
+        base = config.ASR_BASE_URL
+        start = await client.post(f"{base}/api/start", timeout=timeout)
+        start.raise_for_status()
+        session_id = start.json()["session_id"]
+
+        try:
+            chunk = await client.post(
+                f"{base}/api/chunk?session_id={session_id}",
+                content=body,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=timeout,
+            )
+            chunk.raise_for_status()
+            finish = await client.post(
+                f"{base}/api/finish?session_id={session_id}", timeout=timeout
+            )
+            finish.raise_for_status()
+        except httpx.HTTPError:
+            # Close the remote session so it doesn't linger half-open.
+            await client.post(f"{base}/api/finish?session_id={session_id}", timeout=timeout)
+            raise
+
+        j = finish.json()
+        result = {"language": j.get("language") or "", "text": (j.get("text") or "").strip()}
         self.last_asr = result
         return result
 

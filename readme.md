@@ -88,7 +88,7 @@ cp .env.example .env
 
 根目录 `config.yaml` 是后端的主要配置文件，包括：
 
-- `services.asr`：OpenAI 兼容 ASR 网关（`base_url` 带 `/v1` 前缀，含 `model`、`api_key`、`timeout_seconds`）
+- `services.asr`：Qwen3-ASR Streaming 服务（`host` + `port` + `timeout_seconds`，会话协议 `/api/start → /api/chunk → /api/finish`，无需鉴权）
 - `services.tts`：Breeze-TTS-2 地址
 - `services.voiceprint`：本地声纹服务地址
 - `services.kws`：KWS 地址、启用状态与失败降级策略
@@ -196,7 +196,7 @@ npm run dev
 |---|---|---|
 | `GET` | `/health` | 后端状态与上游服务地址 |
 | `POST` | `/api/session/start` | 创建本地交互 session |
-| `POST` | `/api/transcribe?session_id=<id>` | 转写 VAD 产生的完整语音片段（整段 WAV 一次性提交 OpenAI 兼容 ASR 网关） |
+| `POST` | `/api/transcribe?session_id=<id>` | 转写 VAD 产生的完整语音片段（整段作为单个 chunk 推入 Qwen3-ASR Streaming 会话） |
 | `POST` | `/api/kws/detect` | 调用可选的本地 KWS 服务 |
 | `GET` | `/api/session/{id}` | 查询激活状态与侦听到的声音 |
 | `POST` | `/api/session/{id}/turns` | 在 speech-start 创建不可变语音轮次 |
@@ -209,7 +209,7 @@ FastAPI 后端还提供声纹用户和模板管理代理接口，详细契约见
 
 ## 上游音频协议
 
-- ASR 输入：浏览器 VAD 产出 little-endian float32 PCM、16kHz、单声道片段；后端将其转成 16-bit PCM WAV，通过 `POST {asr.base_url}/audio/transcriptions`（multipart，带 `model` 字段）一次性提交转写。
+- ASR 输入：浏览器 VAD 产出 little-endian float32 PCM、16kHz、单声道片段；后端将其作为**单个 chunk** 推入 Qwen3-ASR Streaming 会话（`POST {asr.base_url}/api/chunk`，`Content-Type: application/octet-stream`），由 `/api/finish` 返回最终文本。
 - TTS 请求：对话 Agent 每轮返回 `text` 和动态 `instruction`；后端以 `multipart/form-data` 调用 `/v1/audio/speech`，并附带 `instruction`、配置的 `cfg_scale`、`ref_audio` 和 `ref_text`。Agent 未返回有效 `instruction` 时回退到 `tts.prompt`。
 - TTS 响应：`audio/pcm` 裸 PCM、16-bit、单声道，采样率由上游 `/health` 返回（当前默认 24000Hz）；后端通过 `X-Sample-Rate` 响应头传给前端。
 - Breeze-TTS-2 上游只支持单并发，后端通过锁避免同时发起多个合成请求。

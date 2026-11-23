@@ -118,8 +118,8 @@ def _get_session(session_id: str):
 async def transcribe(request: Request, session_id: str) -> JSONResponse:
     """Transcribe a complete utterance (raw float32 PCM 16k mono).
 
-    Silero VAD gives us a full speech segment; the backend wraps it into a WAV
-    and calls the OpenAI-compatible ASR gateway in one shot.
+    Silero VAD gives us a full speech segment; the backend streams it as one
+    chunk into the Qwen3-ASR session (/api/start → /api/chunk → /api/finish).
     """
     s = _get_session(session_id)
     body = await request.body()
